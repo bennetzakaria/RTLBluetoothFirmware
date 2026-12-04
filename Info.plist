@@ -74,6 +74,60 @@
             <key>IOMatchCategory</key>
             <string>RTLBluetoothFirmware</string>
         </dict>
+
+        <!--
+            Lite-On / Huawei MateBook 16 RTL8822CU (VID 0x1358 = 4952, PID 0xC123 = 49443).
+        -->
+        <key>RTLBluetoothFirmware_RTL8822CU_LiteOn</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>com.opendev.RTLBluetoothFirmware</string>
+
+            <key>IOClass</key>
+            <string>RTLBluetoothFirmware</string>
+
+            <key>IOProviderClass</key>
+            <string>IOUSBHostDevice</string>
+
+            <key>idVendor</key>
+            <integer>4952</integer>
+
+            <key>idProduct</key>
+            <integer>49443</integer>
+
+            <key>IOProbeScore</key>
+            <integer>4000</integer>
+
+            <key>IOMatchCategory</key>
+            <string>RTLBluetoothFirmware</string>
+        </dict>
+
+        <!--
+            Realtek RTL8822CU (VID 0x0BDA = 3034, PID 0xC123 = 49443).
+        -->
+        <key>RTLBluetoothFirmware_RTL8822CU_Realtek</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>com.opendev.RTLBluetoothFirmware</string>
+
+            <key>IOClass</key>
+            <string>RTLBluetoothFirmware</string>
+
+            <key>IOProviderClass</key>
+            <string>IOUSBHostDevice</string>
+
+            <key>idVendor</key>
+            <integer>3034</integer>
+
+            <key>idProduct</key>
+            <integer>49443</integer>
+
+            <key>IOProbeScore</key>
+            <integer>4000</integer>
+
+            <key>IOMatchCategory</key>
+            <string>RTLBluetoothFirmware</string>
+        </dict>
     </dict>
 </dict>
 </plist>

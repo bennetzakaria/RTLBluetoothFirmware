@@ -2,9 +2,9 @@
 /*
  * RTLBluetoothFirmware.cpp
  *
- * IOKit kext — uploads Realtek RTL8761BU firmware to the TP-Link UB500
- * Bluetooth dongle so the macOS 12+ userspace Bluetooth stack (bluetoothd,
- * patched by BlueToolFixup) can drive it as a standard HCI controller.
+ * IOKit kext — uploads Realtek Bluetooth firmware (RTL8761BU, RTL8822CU)
+ * so the macOS 12+ userspace Bluetooth stack (bluetoothd, patched by
+ * BlueToolFixup) can drive the controller as a standard HCI device.
  *
  * Protocol derived from Linux drivers/bluetooth/btrtl.c + btusb.c.
  */
@@ -16,13 +16,120 @@
 #define super IOService
 OSDefineMetaClassAndStructors(RTLBluetoothFirmware, IOService)
 
+namespace {
+
+const RtlChipInfo kSupportedChips[] = {
+    {
+        "RTL8761BU",
+        RTL8761BU_ROM_LMP_SUBVER,
+        RTL8761BU_ROM_HCI_REV,
+        RTL8761BU_ROM_HCI_VER,
+        RTL8761B_PROJECT_ID,
+        false,
+        kRtl8761buFw,
+        kRtl8761buFwLen,
+        kRtl8761buConfig,
+        kRtl8761buConfigLen,
+    },
+    {
+        "RTL8822CU",
+        RTL8822CU_ROM_LMP_SUBVER,
+        RTL8822CU_ROM_HCI_REV,
+        RTL8822CU_ROM_HCI_VER,
+        RTL8822C_PROJECT_ID,
+        false,
+        kRtl8822cuFw,
+        kRtl8822cuFwLen,
+        kRtl8822cuConfig,
+        kRtl8822cuConfigLen,
+    },
+};
+
+struct RtlPatchSubsec {
+    uint8_t         prio;
+    const uint8_t  *data;
+    uint32_t        len;
+    RtlPatchSubsec *next;
+};
+
+void freeSubsecs(RtlPatchSubsec *head)
+{
+    while (head) {
+        RtlPatchSubsec *next = head->next;
+        IOFree(head, sizeof(RtlPatchSubsec));
+        head = next;
+    }
+}
+
+bool isV2Firmware(const uint8_t *fw, uint32_t fwLen)
+{
+    return fwLen >= RTL_EPATCH_SIG_LEN &&
+           memcmp(fw, RTL_EPATCH_SIGNATURE_V2, RTL_EPATCH_SIG_LEN) == 0;
+}
+
+IOReturn parseV2Section(const uint8_t *secData, uint32_t secLen, uint32_t opcode,
+                        uint8_t romVersion, uint8_t keyId,
+                        RtlPatchSubsec **head, uint32_t *patchLen)
+{
+    if (secLen < 4)
+        return kIOReturnBadArgument;
+
+    uint16_t numSubsecs = OSReadLittleInt16(secData, 0);
+    uint32_t secPos = 4;
+
+    for (uint16_t k = 0; k < numSubsecs; k++) {
+        if (secLen - secPos < 8)
+            break;
+
+        uint8_t  eco      = secData[secPos + 0];
+        uint8_t  prio     = secData[secPos + 1];
+        uint8_t  subKeyId = secData[secPos + 2];
+        uint32_t subLen   = OSReadLittleInt32(secData, secPos + 4);
+        secPos += 8;
+
+        if (subLen > secLen - secPos)
+            break;
+
+        const uint8_t *subData = secData + secPos;
+        secPos += subLen;
+
+        if (eco != (uint8_t)(romVersion + 1))
+            continue;
+        if (opcode == RTL_PATCH_SECURITY_HEADER && subKeyId != keyId)
+            continue;
+        if ((uint64_t)(*patchLen) + subLen > UINT32_MAX)
+            return kIOReturnNoMemory;
+
+        RtlPatchSubsec *node = (RtlPatchSubsec *)IOMalloc(sizeof(RtlPatchSubsec));
+        if (!node)
+            return kIOReturnNoMemory;
+        node->prio = prio;
+        node->data = subData;
+        node->len  = subLen;
+        node->next = nullptr;
+
+        // Insert ascending by prio; equal prio keeps earlier-seen subsections first (btrtl.c).
+        RtlPatchSubsec **pp = head;
+        while (*pp && (*pp)->prio < node->prio)
+            pp = &(*pp)->next;
+        node->next = *pp;
+        *pp = node;
+
+        *patchLen += subLen;
+    }
+
+    return kIOReturnSuccess;
+}
+
+} // namespace
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
 
 bool RTLBluetoothFirmware::start(IOService *provider)
 {
-    IOLog(DRV ": start — TP-Link UB500 (RTL8761BU) firmware loader\n");
+    IOLog(DRV ": start — Realtek Bluetooth firmware loader\n");
 
     if (!super::start(provider)) {
         IOLog(DRV ": super::start failed\n");
@@ -65,11 +172,18 @@ void RTLBluetoothFirmware::free()
     super::free();
 }
 
-bool RTLBluetoothFirmware::isRomMode(const RtlLocalVersion &v) const
+const RtlChipInfo *RTLBluetoothFirmware::matchChip(const RtlLocalVersion &v)
 {
-    return v.lmpSubver == RTL8761BU_ROM_LMP_SUBVER &&
-           v.hciRev    == RTL8761BU_ROM_HCI_REV   &&
-           v.hciVer    == RTL8761BU_ROM_HCI_VER;
+    const size_t count = sizeof(kSupportedChips) / sizeof(kSupportedChips[0]);
+    for (size_t i = 0; i < count; i++) {
+        const RtlChipInfo *c = &kSupportedChips[i];
+        if (v.lmpSubver == c->lmpSubver &&
+            v.hciRev    == c->hciRev    &&
+            v.hciVer    == c->hciVer) {
+            return c;
+        }
+    }
+    return nullptr;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -95,22 +209,22 @@ IOReturn RTLBluetoothFirmware::runFirmwareUpload()
      * "drop firmware" command (0xFC66, no completion event), wait, and
      * re-read until the chip is back in ROM mode.
      */
-    if (!isRomMode(ver)) {
+    const RtlChipInfo *chip = matchChip(ver);
+    if (!chip) {
         IOLog(DRV ": not in ROM mode — sending vendor reset (0xFC66)\n");
         hciCmd(RTL_OP_DROP_FW, nullptr, 0);
         IOSleep(300);
 
-        bool back = false;
-        for (int i = 0; i < 4 && !back; i++) {
+        for (int i = 0; i < 4 && !chip; i++) {
             ret = readLocalVersion(&ver);
             if (ret == kIOReturnSuccess) {
-                back = isRomMode(ver);
-                if (back) break;
+                chip = matchChip(ver);
+                if (chip) break;
             }
             IOSleep(250);
         }
 
-        if (!back) {
+        if (!chip) {
             // Chip refuses to drop to ROM — leave whatever firmware is
             // running untouched rather than risk a dead controller.
             if (ret == kIOReturnSuccess)
@@ -125,6 +239,9 @@ IOReturn RTLBluetoothFirmware::runFirmwareUpload()
         }
     }
 
+    IOLog(DRV ": matched %s (lmp_subver=0x%04X hci_rev=0x%04X hci_ver=0x%02X)\n",
+          chip->name, ver.lmpSubver, ver.hciRev, ver.hciVer);
+
     uint8_t romVersion = 0;
     ret = rtlReadRomVersion(&romVersion);
     if (ret != kIOReturnSuccess) {
@@ -134,13 +251,26 @@ IOReturn RTLBluetoothFirmware::runFirmwareUpload()
     IOLog(DRV ": rom_version=0x%02X (patch chip id %u)\n",
           romVersion, romVersion + 1);
 
-    uint8_t  *image    = nullptr;
-    uint32_t  imageLen = 0;
-    ret = buildDownloadImage(romVersion, &image, &imageLen);
+    // v2 ("RTBTCore") containers require key_id from 0xFC61 RTL_SEC_PROJ.
+    // Skip for v1 ("Realtech") so existing RTL8761BU command traffic stays identical.
+    uint8_t keyId = 0;
+    if (isV2Firmware(chip->fwData, chip->fwLen)) {
+        ret = rtlReadSecProj(&keyId);
+        if (ret != kIOReturnSuccess) {
+            IOLog(DRV ": read RTL_SEC_PROJ failed: 0x%08X\n", ret);
+            return ret;
+        }
+        IOLog(DRV ": key_id=%u\n", keyId);
+    }
+
+    uint8_t  *image      = nullptr;
+    uint32_t  imageLen   = 0;
+    uint32_t  usedCfgLen = 0;
+    ret = buildDownloadImage(chip, romVersion, keyId, &image, &imageLen, &usedCfgLen);
     if (ret != kIOReturnSuccess)
         return ret;
     IOLog(DRV ": download image %u bytes (cfg %u bytes appended)\n",
-          imageLen, kRtl8761buConfigLen);
+          imageLen, usedCfgLen);
 
     ret = rtlDownload(image, imageLen);
     IOFree(image, imageLen);
@@ -153,7 +283,7 @@ IOReturn RTLBluetoothFirmware::runFirmwareUpload()
     if (ret == kIOReturnSuccess) {
         IOLog(DRV ": post-download fw version 0x%04X%04X\n",
               ver.hciRev, ver.lmpSubver);
-        if (isRomMode(ver))
+        if (matchChip(ver))
             IOLog(DRV ": WARNING — version unchanged, patch may not be active\n");
     } else {
         IOLog(DRV ": post-download version read failed: 0x%08X "
@@ -525,62 +655,39 @@ IOReturn RTLBluetoothFirmware::rtlReadRomVersion(uint8_t *outVersion)
     return kIOReturnSuccess;
 }
 
-/*
- * Build the download image from the embedded rtl8761bu_fw.bin:
- * validate the "Realtech" epatch container, find the patch whose chip id
- * equals rom_version + 1, copy it, write the fw version into its last
- * 4 bytes, and append rtl8761bu_config.bin.
- * Mirrors rtlbt_parse_firmware() + btrtl_setup_rtl8723b() in btrtl.c.
- */
-IOReturn RTLBluetoothFirmware::buildDownloadImage(uint8_t romVersion,
-                                                  uint8_t **outBuf,
-                                                  uint32_t *outLen)
+IOReturn RTLBluetoothFirmware::rtlReadSecProj(uint8_t *outKeyId)
 {
-    static const uint8_t extensionSig[RTL_EXT_SIG_LEN] = { 0x51, 0x04, 0xFD, 0x77 };
+    // RTL_SEC_PROJ register address command (btrtl.c)
+    static const uint8_t params[5] = { 0x10, 0xA4, 0xAD, 0x00, 0xB0 };
+    uint8_t  evt[EVT_BUF_CAP] = {};
+    uint32_t len = 0;
 
-    const uint8_t  *fw    = kRtl8761buFw;
-    const uint32_t  fwLen = kRtl8761buFwLen;
+    IOReturn ret = hciCmdSync(RTL_OP_READ_REG16, params, sizeof(params),
+                              evt, sizeof(evt), &len);
+    if (ret != kIOReturnSuccess)
+        return ret;
 
-    if (fwLen < RTL_EPATCH_HEADER_LEN + RTL_EXT_SIG_LEN + 3)
-        return kIOReturnBadArgument;
+    // params after status: reg_val[6..7]
+    if (len < 8)
+        return kIOReturnUnderrun;
 
-    if (memcmp(fw, "Realtech", 8) != 0) {
-        IOLog(DRV ": bad epatch signature\n");
-        return kIOReturnBadArgument;
-    }
-    if (memcmp(fw + fwLen - RTL_EXT_SIG_LEN, extensionSig, RTL_EXT_SIG_LEN) != 0) {
-        IOLog(DRV ": extension section signature mismatch\n");
-        return kIOReturnBadArgument;
-    }
+    *outKeyId = evt[6];
+    return kIOReturnSuccess;
+}
 
-    // Walk the extension section backwards to find the project id record.
-    int projectId = -1;
-    const uint8_t *p = fw + fwLen - RTL_EXT_SIG_LEN;
-    while (p >= fw + RTL_EPATCH_HEADER_LEN + 3) {
-        uint8_t opcode = *--p;
-        uint8_t length = *--p;
-        uint8_t data   = *--p;
-
-        if (opcode == 0xFF)             // EOF
-            break;
-        if (length == 0) {
-            IOLog(DRV ": zero-length instruction in extension section\n");
-            return kIOReturnBadArgument;
-        }
-        if (opcode == 0x00 && length == 1) {
-            projectId = data;
-            break;
-        }
-        if (length > (uint8_t)(p - fw))  // would underflow below header
-            return kIOReturnBadArgument;
-        p -= length;
-    }
-
-    if (projectId != RTL8761B_PROJECT_ID) {
-        IOLog(DRV ": firmware project id %d, expected %d (8761B)\n",
-              projectId, RTL8761B_PROJECT_ID);
-        return kIOReturnBadArgument;
-    }
+/*
+ * Parse a v1 ("Realtech") epatch container, select the patch matching
+ * romVersion + 1, allocate patchLen + appendCfgLen bytes, copy the patch,
+ * and write fwVersion into the last 4 bytes of the patch.
+ */
+IOReturn RTLBluetoothFirmware::parseFirmwareV1(const RtlChipInfo *chip,
+                                               uint8_t romVersion,
+                                               uint32_t appendCfgLen,
+                                               uint8_t **outBuf,
+                                               uint32_t *outPatchLen)
+{
+    const uint8_t  *fw    = chip->fwData;
+    const uint32_t  fwLen = chip->fwLen;
 
     uint32_t fwVersion  = OSReadLittleInt32(fw, 8);
     uint16_t numPatches = OSReadLittleInt16(fw, 12);
@@ -614,18 +721,195 @@ IOReturn RTLBluetoothFirmware::buildDownloadImage(uint8_t romVersion,
     IOLog(DRV ": patch fw_version=0x%08X len=%u offset=0x%X\n",
           fwVersion, patchLen, patchOff);
 
-    uint32_t total = (uint32_t)patchLen + kRtl8761buConfigLen;
-    uint8_t *buf = (uint8_t *)IOMalloc(total);
+    if ((uint64_t)patchLen + appendCfgLen > UINT32_MAX)
+        return kIOReturnNoMemory;
+
+    uint8_t *buf = (uint8_t *)IOMalloc(patchLen + appendCfgLen);
     if (!buf)
         return kIOReturnNoMemory;
 
     memcpy(buf, fw + patchOff, patchLen - 4);
     OSWriteLittleInt32(buf, patchLen - 4, fwVersion);
-    if (kRtl8761buConfigLen > 0)
-        memcpy(buf + patchLen, kRtl8761buConfig, kRtl8761buConfigLen);
 
-    *outBuf = buf;
-    *outLen = total;
+    *outBuf      = buf;
+    *outPatchLen = patchLen;
+    return kIOReturnSuccess;
+}
+
+/*
+ * Parse a v2 ("RTBTCore") epatch container: walk sections up to
+ * fwLen - RTL_EPATCH_V2_TAIL_LEN, collect matching subsections ordered by
+ * priority, allocate patchLen + appendCfgLen bytes, and copy them in order.
+ */
+IOReturn RTLBluetoothFirmware::parseFirmwareV2(const RtlChipInfo *chip,
+                                               uint8_t romVersion,
+                                               uint8_t keyId,
+                                               uint32_t appendCfgLen,
+                                               uint8_t **outBuf,
+                                               uint32_t *outPatchLen)
+{
+    const uint8_t  *fw    = chip->fwData;
+    const uint32_t  fwLen = chip->fwLen;
+
+    uint32_t fwVerLo     = OSReadLittleInt32(fw, 8);
+    uint32_t fwVerHi     = OSReadLittleInt32(fw, 12);
+    uint32_t numSections = OSReadLittleInt32(fw, 16);
+
+    const uint32_t end = fwLen - RTL_EPATCH_V2_TAIL_LEN;
+    uint32_t pos = RTL_EPATCH_HEADER_V2_LEN;
+
+    RtlPatchSubsec *head = nullptr;
+    uint32_t patchLen = 0;
+
+    for (uint32_t s = 0; s < numSections; s++) {
+        if (end - pos < 8)
+            break;
+
+        uint32_t opcode = OSReadLittleInt32(fw, pos);
+        uint32_t secLen = OSReadLittleInt32(fw, pos + 4);
+        pos += 8;
+
+        if (secLen > end - pos)
+            break;
+
+        const uint8_t *secData = fw + pos;
+        pos += secLen;
+
+        if (opcode != RTL_PATCH_SNIPPETS &&
+            opcode != RTL_PATCH_DUMMY_HEADER &&
+            !(opcode == RTL_PATCH_SECURITY_HEADER && keyId != 0)) {
+            continue;
+        }
+
+        IOReturn ret = parseV2Section(secData, secLen, opcode, romVersion,
+                                      keyId, &head, &patchLen);
+        if (ret != kIOReturnSuccess) {
+            freeSubsecs(head);
+            return ret;
+        }
+    }
+
+    if (patchLen == 0) {
+        freeSubsecs(head);
+        IOLog(DRV ": no v2 patch subsection for chip id %u (rom_version 0x%02X)\n",
+              romVersion + 1, romVersion);
+        return kIOReturnBadArgument;
+    }
+
+    if ((uint64_t)patchLen + appendCfgLen > UINT32_MAX) {
+        freeSubsecs(head);
+        return kIOReturnNoMemory;
+    }
+
+    uint8_t *buf = (uint8_t *)IOMalloc(patchLen + appendCfgLen);
+    if (!buf) {
+        freeSubsecs(head);
+        return kIOReturnNoMemory;
+    }
+
+    uint32_t written = 0;
+    for (RtlPatchSubsec *cur = head; cur; cur = cur->next) {
+        if (cur->len > 0)
+            memcpy(buf + written, cur->data, cur->len);
+        written += cur->len;
+    }
+    freeSubsecs(head);
+
+    IOLog(DRV ": patch v2 fw_version=0x%08X%08X len=%u\n",
+          fwVerHi, fwVerLo, patchLen);
+
+    *outBuf      = buf;
+    *outPatchLen = patchLen;
+    return kIOReturnSuccess;
+}
+
+/*
+ * Build the download image from the matched chip's embedded firmware:
+ * validate the epatch signature and extension-section project id, parse the
+ * v1 ("Realtech") or v2 ("RTBTCore") patch payload, and append config if any.
+ * Mirrors rtlbt_parse_firmware() + btrtl_setup_rtl8723b() in btrtl.c.
+ */
+IOReturn RTLBluetoothFirmware::buildDownloadImage(const RtlChipInfo *chip,
+                                                  uint8_t romVersion,
+                                                  uint8_t keyId,
+                                                  uint8_t **outBuf,
+                                                  uint32_t *outLen,
+                                                  uint32_t *outCfgLen)
+{
+    static const uint8_t extensionSig[RTL_EXT_SIG_LEN] = { 0x51, 0x04, 0xFD, 0x77 };
+
+    const uint8_t  *fw    = chip->fwData;
+    const uint32_t  fwLen = chip->fwLen;
+
+    if (fwLen < RTL_EPATCH_SIG_LEN)
+        return kIOReturnBadArgument;
+
+    bool isV1 = (memcmp(fw, RTL_EPATCH_SIGNATURE, RTL_EPATCH_SIG_LEN) == 0);
+    bool isV2 = (!isV1 && isV2Firmware(fw, fwLen));
+    if (!isV1 && !isV2) {
+        IOLog(DRV ": bad epatch signature\n");
+        return kIOReturnBadArgument;
+    }
+
+    const uint32_t headerLen = isV2 ? RTL_EPATCH_HEADER_V2_LEN : RTL_EPATCH_HEADER_LEN;
+    if (fwLen < headerLen + RTL_EXT_SIG_LEN + 3)
+        return kIOReturnBadArgument;
+
+    if (memcmp(fw + fwLen - RTL_EXT_SIG_LEN, extensionSig, RTL_EXT_SIG_LEN) != 0) {
+        IOLog(DRV ": extension section signature mismatch\n");
+        return kIOReturnBadArgument;
+    }
+
+    // Walk the extension section backwards to find the project id record.
+    int projectId = -1;
+    const uint8_t *p = fw + fwLen - RTL_EXT_SIG_LEN;
+    while (p >= fw + headerLen + 3) {
+        uint8_t opcode = *--p;
+        uint8_t length = *--p;
+        uint8_t data   = *--p;
+
+        if (opcode == 0xFF)             // EOF
+            break;
+        if (length == 0) {
+            IOLog(DRV ": zero-length instruction in extension section\n");
+            return kIOReturnBadArgument;
+        }
+        if (opcode == 0x00 && length == 1) {
+            projectId = data;
+            break;
+        }
+        if ((uint32_t)length > (uint32_t)(p - fw))  // would underflow below header
+            return kIOReturnBadArgument;
+        p -= length;
+    }
+
+    if (projectId != (int)chip->projectId) {
+        IOLog(DRV ": firmware project id %d, expected %u (%s)\n",
+              projectId, chip->projectId, chip->name);
+        return kIOReturnBadArgument;
+    }
+
+    uint32_t appendCfgLen = (chip->cfgData && chip->cfgLen > 0 && keyId == 0)
+                            ? chip->cfgLen : 0;
+    if (chip->configNeeded && appendCfgLen == 0) {
+        IOLog(DRV ": mandatory config missing for %s\n", chip->name);
+        return kIOReturnBadArgument;
+    }
+
+    uint8_t *buf      = nullptr;
+    uint32_t patchLen = 0;
+    IOReturn ret = isV2
+        ? parseFirmwareV2(chip, romVersion, keyId, appendCfgLen, &buf, &patchLen)
+        : parseFirmwareV1(chip, romVersion, appendCfgLen, &buf, &patchLen);
+    if (ret != kIOReturnSuccess)
+        return ret;
+
+    if (appendCfgLen > 0)
+        memcpy(buf + patchLen, chip->cfgData, appendCfgLen);
+
+    *outBuf    = buf;
+    *outLen    = patchLen + appendCfgLen;
+    *outCfgLen = appendCfgLen;
     return kIOReturnSuccess;
 }
 
